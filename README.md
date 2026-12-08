@@ -109,9 +109,9 @@ Measured on an ESP32-S3 board (macOS host):
 | Build | Early write | Passed |
 | --- | --- | --- |
 | `stock` | no | 3 of 3 |
+| `fixed` | no | 3 of 3 |
 | `stock` | yes | 0 of 5 |
 | `fixed` | yes | 5 of 5 |
-| `fixed` | no | 3 of 3 |
 
 ## A second issue: the IN-token interrupt's CPU cost
 
@@ -134,6 +134,36 @@ pio run -d in-token -e stock -t upload --upload-port <port>
 `sampled` uses the fork tag
 [`3.3.13-hwcdc2`](https://github.com/m-mcgowan/arduino-esp32/tree/3.3.13-hwcdc2), which has both
 fixes. `while (!Serial)` still sees the port open with it.
+
+## A third issue: `flush()` drops output just after the host opens the port
+
+`flush-loss/` shows another side effect of #13048. `HWCDC::flush()` discards the TX queue whenever
+`isCDC_Connected()` reads the port as closed. On the C3/S3, `isCDC_Connected()` calls the port open
+only after 100 ms of unbroken IN-token polling (`HWCDC_TOKEN_STABLE_US`), so output written and
+flushed in that first 100 ms is thrown away while the host is reading. A sketch that answers as soon
+as the host speaks after a reset loses lines.
+
+The sketch writes nothing until the host sends `0x01`, then prints three lines with two `flush()`
+calls. `host.py` resets the board, keeps the port open, sends `0x01` after 2 s and checks that all
+three lines arrive:
+
+```bash
+pio run -d flush-loss -e stock -t upload --upload-port <port>
+python flush-loss/host.py <port>          # expect: RESULT passed=0/20
+
+pio run -d flush-loss -e fixed -t upload --upload-port <port>
+python flush-loss/host.py <port>          # expect: RESULT passed=20/20
+```
+
+| Environment | Core | Tries with all three lines |
+| --- | --- | --- |
+| `stock` | 3.3.13 | 0 of 20 |
+| `hwcdc2` | fork tag [`3.3.13-hwcdc2`](https://github.com/m-mcgowan/arduino-esp32/tree/3.3.13-hwcdc2) (the two fixes above) | 0 of 20 |
+| `fixed` | fork tag [`3.3.13-hwcdc3`](https://github.com/m-mcgowan/arduino-esp32/tree/3.3.13-hwcdc3): `hwcdc2` plus the `flush()` change | 20 of 20 |
+
+The change: `flush()` drops the queue only when the host has not polled the IN endpoint within
+`HWCDC_TOKEN_RECENT_US` (20 ms). While the host polls, `flush()` waits for the queue to drain, as it
+does on an open port; with no host polling it still returns at once.
 
 ## Related
 
